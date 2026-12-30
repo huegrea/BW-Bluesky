@@ -26,7 +26,7 @@ jobs:
 
       - name: Afleveringen controleren en posten
         env:
-          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE || vars.BSKY_HANDLE }}
+          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE || vars.BSKY_HANDLE || 'hugoreitsma.bsky.social' }}
           BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
           PROEF: ${{ inputs.proefdraaien && '--dry-run' || '' }}
         run: python3 post_afleveringen.py $PROEF

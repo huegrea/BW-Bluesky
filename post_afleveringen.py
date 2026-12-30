@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Post nieuwe afleveringen van Boekestijn en De Wijk op Bluesky.
+"""Post de doordeweekse updates van Boekestijn en De Wijk op Bluesky.
 
 Gebruikt alleen de standaardbibliotheek van Python.
 
@@ -13,24 +13,38 @@ import json
 import os
 import re
 import sys
+import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 FEED_URL = "https://omny.fm/shows/boekestijn-en-de-wijk/playlists/podcast.rss"
+BNR_PAGINA = "https://www.bnr.nl/podcast/boekestijn-en-de-wijk"
 SERVICE = "https://bsky.social"
 STATE_FILE = Path(__file__).with_name("geposte_afleveringen.json")
 
+# Wat er gepost wordt: afleveringen op deze dagen, met een regel van drie subkopjes.
+# 0 = maandag, 1 = dinsdag, 2 = woensdag, 3 = donderdag, 4 = vrijdag
+DAGEN = {0, 1, 2, 3, 4}
+AANTAL_SUBKOPJES = 3
+VERMELDINGEN = ["ajboekestijn.bsky.social", "robdewijk.bsky.social"]
+
 MAX_TEKENS = 300
-MAX_LINK_TEKENS = 60
+MAX_PAD_TEKENS = 13
 MAX_THUMB_BYTES = 1_000_000
 # Vangnetten tegen een stortvloed aan posts als de feed ooit verandert.
 MAX_POSTS_PER_RUN = 3
 MAX_LEEFTIJD = timedelta(days=7)
+# Zolang wachten we op de pagina op bnr.nl; daarna gebruiken we de link uit de feed.
+WACHT_OP_BNR = timedelta(hours=3)
 
+TIJDZONE = ZoneInfo("Europe/Amsterdam")
+DAGNAMEN = "maandag dinsdag woensdag donderdag vrijdag zaterdag zondag".split()
 ITUNES = "{http://www.itunes.com/dtds/podcast-1.0.dtd}"
 
 
@@ -84,7 +98,7 @@ def lees_feed(xml_bytes):
                 "link": link,
                 "datum": gepubliceerd,
                 "samenvatting": samenvatting(item.findtext("description")),
-                "beeld": beeld.get("href") if beeld is not None else None,
+                "beelden": [beeld.get("href")] if beeld is not None else [],
             }
         )
     if not afleveringen:
@@ -116,28 +130,121 @@ def kort_titel_in(titel, maximum):
     return resultaat or kort_in(onderwerpen[0] if onderwerpen else titel, maximum)
 
 
-def maak_tekst(aflevering):
-    """Geeft (tekst, facets). De facet maakt de link aanklikbaar."""
+def maak_tekst(aflevering, dids=None):
+    """Geeft (tekst, facets). Facets maken de handles en de link aanklikbaar."""
     link = aflevering["link"]
-    zichtbaar = re.sub(r"^https?://(www\.)?", "", link)
-    if len(zichtbaar) > MAX_LINK_TEKENS:
-        zichtbaar = zichtbaar[: MAX_LINK_TEKENS - 1] + "…"
-    voor, midden = "🎙️ Nieuw: ", "\n\nLuister: "
-    ruimte = MAX_TEKENS - len(voor) - len(midden) - len(zichtbaar)
-    begin = voor + kort_titel_in(aflevering["titel"], ruimte) + midden
-    tekst = begin + zichtbaar
-    # Bluesky telt posities in UTF-8-bytes, niet in tekens.
-    start = len(begin.encode("utf-8"))
-    facets = [
-        {
-            "index": {"byteStart": start, "byteEnd": start + len(zichtbaar.encode("utf-8"))},
-            "features": [{"$type": "app.bsky.richtext.facet#link", "uri": link}],
-        }
-    ]
+    delen = urllib.parse.urlsplit(link)
+    pad = delen.path if len(delen.path) <= MAX_PAD_TEKENS else delen.path[:MAX_PAD_TEKENS] + "..."
+    zichtbaar = delen.netloc + pad
+    vermeldingen = " ".join(f"@{h}" for h in VERMELDINGEN)
+    ruimte = MAX_TEKENS - len(vermeldingen) - len(zichtbaar) - 2
+    tekst = kort_titel_in(aflevering["samenvatting"], ruimte) + "\n"
+    facets = []
+
+    def voeg_toe(stuk, kenmerk):
+        nonlocal tekst
+        # Bluesky telt posities in UTF-8-bytes, niet in tekens.
+        start = len(tekst.encode("utf-8"))
+        tekst += stuk
+        if kenmerk:
+            index = {"byteStart": start, "byteEnd": len(tekst.encode("utf-8"))}
+            facets.append({"index": index, "features": [kenmerk]})
+
+    for nummer, handle in enumerate(VERMELDINGEN):
+        if nummer:
+            tekst += " "
+        did = (dids or {}).get(handle)
+        voeg_toe(f"@{handle}", did and {"$type": "app.bsky.richtext.facet#mention", "did": did})
+    tekst += "\n"
+    voeg_toe(zichtbaar, {"$type": "app.bsky.richtext.facet#link", "uri": link})
     return tekst, facets
 
 
+# --- Selectie -------------------------------------------------------------
+
+
+def dag(aflevering):
+    return aflevering["datum"].astimezone(TIJDZONE).weekday()
+
+
+def heeft_subkopjes(aflevering):
+    onderwerpen = [o for o in aflevering["samenvatting"].split("|") if o.strip()]
+    return len(onderwerpen) >= AANTAL_SUBKOPJES
+
+
+def oordeel(aflevering):
+    """Waarom een aflevering niet gepost wordt, of None als dat wel moet."""
+    if dag(aflevering) not in DAGEN:
+        return f"{DAGNAMEN[dag(aflevering)]} staat uit"
+    if not heeft_subkopjes(aflevering):
+        return "geen drie subkopjes"
+    return None
+
+
+# --- Pagina op bnr.nl -----------------------------------------------------
+
+
+def slug(titel):
+    kaal = unicodedata.normalize("NFKD", titel).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", re.sub(r"['’]", "", kaal)).strip("-")
+
+
+def haal_tekst(url):
+    """De HTML van een pagina, of een lege tekst als dat niet lukt."""
+    try:
+        return http(url)[0].decode("utf-8", "replace")
+    except OSError as fout:
+        print(f"Let op: {url} is niet te lezen ({fout}).")
+        return ""
+
+
+def zoek_bnr_link(aflevering, overzicht):
+    """Zoekt de aflevering op de overzichtspagina van BNR, op titel."""
+    zoek = {slug(aflevering["titel"]), aflevering["link"].rstrip("/").rsplit("/", 1)[-1]}
+    paden = re.findall(r"/podcast/boekestijn-en-de-wijk/\d+/[a-z0-9-]+", overzicht.replace("\\/", "/"))
+    for pad in paden:
+        if pad.rsplit("/", 1)[-1] in zoek:
+            return "https://www.bnr.nl" + pad
+    return None
+
+
+def zoek_deelbeeld(pagina):
+    """Het plaatje dat BNR zelf voor linkkaarten opgeeft."""
+    for tag in re.findall(r"<meta\b[^>]*>", pagina, flags=re.I):
+        if re.search(r"""property=["']og:image["']""", tag, flags=re.I):
+            inhoud = re.search(r"""content=["'](https://[^"']+)["']""", tag, flags=re.I)
+            if inhoud:
+                return html.unescape(inhoud.group(1))
+    return None
+
+
+def met_bnr_gegevens(aflevering, overzicht):
+    """Vervangt de feedlink door de BNR-pagina, als die gevonden is."""
+    link = zoek_bnr_link(aflevering, overzicht)
+    if not link:
+        return aflevering
+    beeld = zoek_deelbeeld(haal_tekst(link))
+    return {**aflevering, "link": link, "beelden": [beeld, *aflevering["beelden"]]}
+
+
+def kale_link(link):
+    delen = urllib.parse.urlsplit(link)
+    return delen.netloc.removeprefix("www.") + delen.path.rstrip("/")
+
+
 # --- Bluesky --------------------------------------------------------------
+
+
+def zoek_dids():
+    """Vaste id's van de vermelde accounts; zonder id blijft de handle gewone tekst."""
+    dids = {}
+    for handle in VERMELDINGEN:
+        try:
+            body, _ = http(f"{SERVICE}/xrpc/com.atproto.identity.resolveHandle?handle={handle}")
+            dids[handle] = json.loads(body)["did"]
+        except (OSError, ValueError, KeyError) as fout:
+            print(f"Let op: @{handle} niet gevonden ({fout}).")
+    return dids
 
 
 class Bluesky:
@@ -171,15 +278,15 @@ class Bluesky:
             links.add(post.get("embed", {}).get("external", {}).get("uri"))
             for facet in post.get("facets", []):
                 links.update(f.get("uri") for f in facet.get("features", []))
-        return links - {None}
+        return {kale_link(link) for link in links if link}
 
-    def upload_beeld(self, url):
-        """Uploadt het plaatje voor de linkkaart; zonder plaatje gaat de post ook door."""
-        if not url:
-            return None
-        kandidaten = [url]
-        if "size=Large" in url:
-            kandidaten.append(url.replace("size=Large", "size=Medium"))
+    def upload_beeld(self, beelden):
+        """Uploadt het eerste bruikbare plaatje; zonder plaatje gaat de post ook door."""
+        kandidaten = []
+        for url in filter(None, beelden):
+            kandidaten.append(url)
+            if "size=Large" in url:
+                kandidaten.append(url.replace("size=Large", "size=Medium"))
         for kandidaat in kandidaten:
             try:
                 beeld, headers = http(kandidaat)
@@ -195,14 +302,14 @@ class Bluesky:
                 print(f"Let op: plaatje overgeslagen ({fout}).")
         return None
 
-    def plaats(self, aflevering):
-        tekst, facets = maak_tekst(aflevering)
+    def plaats(self, aflevering, dids):
+        tekst, facets = maak_tekst(aflevering, dids)
         kaart = {
             "uri": aflevering["link"],
-            "title": aflevering["titel"],
+            "title": f"{aflevering['titel']} | BNR Nieuwsradio",
             "description": kort_in(aflevering["samenvatting"], 300),
         }
-        thumb = self.upload_beeld(aflevering["beeld"])
+        thumb = self.upload_beeld(aflevering["beelden"])
         if thumb:
             kaart["thumb"] = thumb
         self._post_json(
@@ -240,20 +347,25 @@ def bewaar_gezien(gezien):
 # --- Hoofdprogramma -------------------------------------------------------
 
 
-def toon(aflevering):
-    tekst, _ = maak_tekst(aflevering)
-    print(f"--- Voorbeeldpost ({len(tekst)} tekens) ---\n{tekst}\n")
-    print(f"[Linkkaart] {aflevering['titel']}\n            {aflevering['samenvatting']}\n---")
-
-
 def proefdraaien(afleveringen, gezien, handle, wachtwoord):
     print("PROEFDRAAIEN: er wordt niets gepost en niets onthouden.\n")
-    nieuw = [a for a in afleveringen if gezien is not None and a["id"] not in gezien]
     if gezien is None:
-        print("Eerste keer: bij een echte run worden alle huidige afleveringen alleen gemarkeerd.")
-    print(f"Afleveringen in de feed: {len(afleveringen)}. Nieuw: {len(nieuw)}.")
-    print("Zo ziet een post over de nieuwste aflevering eruit:\n")
-    toon(afleveringen[0])
+        print("Eerste keer: een echte run onthoudt alleen welke afleveringen er al zijn.\n")
+    print("De nieuwste afleveringen en wat het programma ermee zou doen:")
+    for aflevering in afleveringen[:7]:
+        reden = oordeel(aflevering)
+        moment = aflevering["datum"].astimezone(TIJDZONE).strftime("%d-%m")
+        print(f"  {DAGNAMEN[dag(aflevering)]} {moment}  {aflevering['titel']}: ", end="")
+        print(f"niet posten ({reden})" if reden else "posten")
+
+    voorbeeld = next((a for a in afleveringen if not oordeel(a)), None)
+    if voorbeeld:
+        voorbeeld = met_bnr_gegevens(voorbeeld, haal_tekst(BNR_PAGINA))
+        tekst, facets = maak_tekst(voorbeeld, zoek_dids())
+        print(f"\n--- Voorbeeldpost ({len(tekst)} tekens) ---\n{tekst}\n")
+        print(f"[Linkkaart] {voorbeeld['titel']} | BNR Nieuwsradio\n            {voorbeeld['link']}")
+        print(f"[Aanklikbaar] {len(facets)} van {len(VERMELDINGEN) + 1} (handles en link)\n---")
+
     if handle and wachtwoord:
         Bluesky(handle, wachtwoord)
         print("\nInloggen op Bluesky is gelukt.")
@@ -293,21 +405,35 @@ def main(argv=None):
         return 0
 
     al_gedeeld = bluesky.recent_gedeelde_links()
-    grens = datetime.now(timezone.utc) - MAX_LEEFTIJD
+    overzicht = haal_tekst(BNR_PAGINA)
+    dids = zoek_dids()
+    nu = datetime.now(timezone.utc)
     geplaatst = 0
-    for aflevering in nieuw:
-        if aflevering["datum"] < grens:
-            print(f"Overgeslagen (ouder dan {MAX_LEEFTIJD.days} dagen): {aflevering['titel']}")
-        elif aflevering["link"] in al_gedeeld:
-            print(f"Overgeslagen (staat al op Bluesky): {aflevering['titel']}")
-        elif geplaatst >= MAX_POSTS_PER_RUN:
-            print(f"Wacht tot de volgende run: {aflevering['titel']}")
+    for origineel in nieuw:
+        titel = origineel["titel"]
+        if origineel["datum"] < nu - MAX_LEEFTIJD:
+            print(f"Overgeslagen (ouder dan {MAX_LEEFTIJD.days} dagen): {titel}")
+        elif dag(origineel) not in DAGEN:
+            print(f"Overgeslagen ({oordeel(origineel)}): {titel}")
+        elif not heeft_subkopjes(origineel):
+            # Niet onthouden: misschien worden de subkopjes later nog toegevoegd.
+            print(f"Niet gepost (geen drie subkopjes): {titel}")
             continue
         else:
-            bluesky.plaats(aflevering)
-            geplaatst += 1
-            print(f"Gepost: {aflevering['titel']}")
-        gezien.add(aflevering["id"])
+            aflevering = met_bnr_gegevens(origineel, overzicht)
+            if {kale_link(origineel["link"]), kale_link(aflevering["link"])} & al_gedeeld:
+                print(f"Overgeslagen (staat al op Bluesky): {titel}")
+            elif geplaatst >= MAX_POSTS_PER_RUN:
+                print(f"Wacht tot de volgende run: {titel}")
+                continue
+            elif aflevering is origineel and origineel["datum"] > nu - WACHT_OP_BNR:
+                print(f"Wacht op de pagina op bnr.nl: {titel}")
+                continue
+            else:
+                bluesky.plaats(aflevering, dids)
+                geplaatst += 1
+                print(f"Gepost: {titel}")
+        gezien.add(origineel["id"])
         # Na elke post bewaren, zodat een latere fout geen dubbele post oplevert.
         bewaar_gezien(gezien)
     return 0
