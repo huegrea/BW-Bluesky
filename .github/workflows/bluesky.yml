@@ -1,0 +1,50 @@
+name: Nieuwe afleveringen op Bluesky
+
+on:
+  schedule:
+    - cron: "17 * * * *" # elk uur, om 17 minuten over
+  workflow_dispatch:
+    inputs:
+      proefdraaien:
+        description: "Proefdraaien (niets posten)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # om geposte_afleveringen.json bij te werken
+
+concurrency:
+  group: bluesky
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Afleveringen controleren en posten
+        env:
+          BSKY_HANDLE: ${{ secrets.BSKY_HANDLE || vars.BSKY_HANDLE || 'hugoreitsma.bsky.social' }}
+          BSKY_APP_PASSWORD: ${{ secrets.BSKY_APP_PASSWORD }}
+          PROEF: ${{ inputs.proefdraaien && '--dry-run' || '' }}
+        run: python3 post_afleveringen.py $PROEF
+
+      - name: Onthouden wat al gepost is
+        if: always()
+        run: |
+          if [ ! -f geposte_afleveringen.json ]; then
+            echo "Niets te onthouden."
+            exit 0
+          fi
+          git add geposte_afleveringen.json
+          if git diff --cached --quiet; then
+            echo "Niets te onthouden."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Geposte afleveringen bijgewerkt"
+          git pull --rebase
+          git push
