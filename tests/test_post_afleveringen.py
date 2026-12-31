@@ -138,9 +138,15 @@ class RunTests(Basis):
 
     def test_wacht_eerst_op_bnr(self):
         p.bewaar_gezien(set())
-        net = NepInternet(feed(("a", "A", -1 / 8)), bnr=None)  # een uur oud
+        net = NepInternet(feed(("a", "A", -1 / 8)), bnr="<html>")  # een uur oud
         self.draai(net)
         self.assertEqual((net.posts, p.lees_gezien()), ([], set()))
+
+    def test_wacht_niet_als_bnr_weigert(self):
+        p.bewaar_gezien(set())
+        net = NepInternet(feed(("a", "A", -1 / 8)), bnr=None)
+        self.draai(net)
+        self.assertEqual(net.posts[0]["embed"]["external"]["uri"], "https://omny.fm/shows/x/a")
 
     def test_zonder_subkopjes_niet_gepost_tot_ze_er_zijn(self):
         p.bewaar_gezien(set())

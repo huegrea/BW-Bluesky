@@ -10,7 +10,7 @@ Daaronder staat een linkkaart naar de aflevering op bnr.nl.
 
 **Wat wordt gepost:** afleveringen van maandag tot en met vrijdag met drie subkopjes. Afleveringen zonder die subkopjes, zoals een ingelaste extra, worden niet gepost. De dagen staan bovenin `post_afleveringen.py` bij `DAGEN`.
 
-**Link:** het programma zoekt de aflevering op bnr.nl. Staat die daar na drie uur nog niet, dan gebruikt het de link uit de podcastfeed.
+**Link:** het programma zoekt de aflevering op bnr.nl. Staat die daar na drie uur nog niet, of laat bnr.nl het programma niet toe, dan gebruikt het de link uit de podcastfeed (omny.fm).
 
 Bij de allereerste echte run post het niets: het onthoudt dan alleen welke afleveringen er al zijn.
 

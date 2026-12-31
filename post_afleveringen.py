@@ -40,7 +40,8 @@ MAX_THUMB_BYTES = 1_000_000
 # Vangnetten tegen een stortvloed aan posts als de feed ooit verandert.
 MAX_POSTS_PER_RUN = 3
 MAX_LEEFTIJD = timedelta(days=7)
-# Zolang wachten we op de pagina op bnr.nl; daarna gebruiken we de link uit de feed.
+# Zolang wachten we tot een aflevering op bnr.nl staat; daarna gebruiken we de link uit
+# de feed. Is bnr.nl helemaal niet te lezen, dan heeft wachten geen zin.
 WACHT_OP_BNR = timedelta(hours=3)
 
 TIJDZONE = ZoneInfo("Europe/Amsterdam")
@@ -426,7 +427,7 @@ def main(argv=None):
             elif geplaatst >= MAX_POSTS_PER_RUN:
                 print(f"Wacht tot de volgende run: {titel}")
                 continue
-            elif aflevering is origineel and origineel["datum"] > nu - WACHT_OP_BNR:
+            elif overzicht and aflevering is origineel and origineel["datum"] > nu - WACHT_OP_BNR:
                 print(f"Wacht op de pagina op bnr.nl: {titel}")
                 continue
             else:
